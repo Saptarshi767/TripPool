@@ -1,0 +1,89 @@
+'use strict';
+const crypto = require('node:crypto');
+const { promisify } = require('node:util');
+const { q } = require('./db');
+
+const scrypt = promisify(crypto.scrypt);
+const SESSION_COOKIE = 'ts_session';
+const SESSION_DAYS = 60;
+const SCRYPT = { N: 16384, r: 8, p: 1 };
+
+async function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const hash = await scrypt(password, salt, 64, SCRYPT);
+  return `scrypt$${salt.toString('base64')}$${hash.toString('base64')}`;
+}
+
+async function verifyPassword(password, stored) {
+  const [scheme, saltB64, hashB64] = String(stored).split('$');
+  if (scheme !== 'scrypt' || !saltB64 || !hashB64) return false;
+  const expected = Buffer.from(hashB64, 'base64');
+  const actual = await scrypt(password, Buffer.from(saltB64, 'base64'), expected.length, SCRYPT);
+  return crypto.timingSafeEqual(expected, actual);
+}
+
+const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
+
+async function createSession(userId) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  await q.run(
+    `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, now() + make_interval(days => ?))`,
+    sha256(token),
+    userId,
+    SESSION_DAYS
+  );
+  await q.run('DELETE FROM sessions WHERE expires_at < now()');
+  return { token, maxAge: SESSION_DAYS * 86400 };
+}
+
+function parseCookies(header) {
+  const out = {};
+  for (const part of String(header || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) {
+      try {
+        out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+      } catch {
+        /* ignore malformed cookie */
+      }
+    }
+  }
+  return out;
+}
+
+async function userFromRequest(req) {
+  const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  if (!token) return null;
+  const row = await q.get(
+    `SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = ? AND s.expires_at > now()`,
+    sha256(token)
+  );
+  return row ? { id: row.id, name: row.name, email: row.email, token } : null;
+}
+
+async function destroySession(token) {
+  if (token) await q.run('DELETE FROM sessions WHERE token_hash = ?', sha256(token));
+}
+
+function sessionCookie(req, token, maxAge) {
+  const secure =
+    req.headers['x-forwarded-proto'] === 'https' || req.socket?.encrypted || process.env.VERCEL || process.env.COOKIE_SECURE === '1';
+  return [`${SESSION_COOKIE}=${token}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`, secure ? 'Secure' : '']
+    .filter(Boolean)
+    .join('; ');
+}
+
+/** Counts hits for `key` within the window (stored in Postgres so it works across serverless instances). */
+async function rateLimited(key, limit = 10, windowMinutes = 10) {
+  await q.run('INSERT INTO rate_hits (key) VALUES (?)', key);
+  const { c } = await q.get(
+    `SELECT count(*)::int AS c FROM rate_hits WHERE key = ? AND at > now() - make_interval(mins => ?)`,
+    key,
+    windowMinutes
+  );
+  if (Math.random() < 0.02) await q.run(`DELETE FROM rate_hits WHERE at < now() - interval '1 day'`);
+  return c > limit;
+}
+
+module.exports = { hashPassword, verifyPassword, createSession, userFromRequest, destroySession, sessionCookie, rateLimited };
