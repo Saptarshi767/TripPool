@@ -74,16 +74,50 @@ function sessionCookie(req, token, maxAge) {
     .join('; ');
 }
 
-/** Counts hits for `key` within the window (stored in Postgres so it works across serverless instances). */
-async function rateLimited(key, limit = 10, windowMinutes = 10) {
-  await q.run('INSERT INTO rate_hits (key) VALUES (?)', key);
-  const { c } = await q.get(
-    `SELECT count(*)::int AS c FROM rate_hits WHERE key = ? AND at > now() - make_interval(mins => ?)`,
+// ---------- attempt limits ----------
+// Stored in Postgres so they work across serverless instances. Callers record only *failed*
+// attempts, and checking never records anything, so retrying while blocked does not extend the wait.
+
+/** Short hash so emails and IPs are not stored in plain text in rate_hits. */
+const limitKey = (s) => crypto.createHash('sha256').update(String(s)).digest('hex').slice(0, 32);
+
+/** Returns 0 when allowed, otherwise the seconds until the oldest attempt in the window expires. */
+async function checkLimit(key, limit, windowMinutes) {
+  const r = await q.get(
+    `SELECT count(*)::int AS c,
+            extract(epoch FROM (min(at) + make_interval(mins => ?) - now()))::int AS wait
+       FROM rate_hits WHERE key = ? AND at > now() - make_interval(mins => ?)`,
+    windowMinutes,
     key,
     windowMinutes
   );
-  if (Math.random() < 0.02) await q.run(`DELETE FROM rate_hits WHERE at < now() - interval '1 day'`);
-  return c > limit;
+  return r.c >= limit ? Math.max(1, r.wait || 1) : 0;
 }
 
-module.exports = { hashPassword, verifyPassword, createSession, userFromRequest, destroySession, sessionCookie, rateLimited };
+async function recordAttempt(key) {
+  await q.run('INSERT INTO rate_hits (key) VALUES (?)', key);
+  if (Math.random() < 0.02) await q.run(`DELETE FROM rate_hits WHERE at < now() - interval '1 day'`);
+}
+
+async function clearAttempts(key) {
+  await q.run('DELETE FROM rate_hits WHERE key = ?', key);
+}
+
+const waitText = (seconds) => {
+  const m = Math.ceil(seconds / 60);
+  return m <= 1 ? 'a minute' : `${m} minutes`;
+};
+
+module.exports = {
+  hashPassword,
+  verifyPassword,
+  createSession,
+  userFromRequest,
+  destroySession,
+  sessionCookie,
+  limitKey,
+  checkLimit,
+  recordAttempt,
+  clearAttempts,
+  waitText,
+};

@@ -80,12 +80,27 @@ const clientIp = (req) =>
     .split(',')[0]
     .trim();
 
+// Only failed attempts count. A correct sign-in clears that email's failures.
+const LIMITS = {
+  loginEmail: { limit: 8, mins: 15 }, // wrong passwords for one email
+  loginIp: { limit: 40, mins: 15 }, // wrong passwords from one network, any email
+  register: { limit: 10, mins: 60 }, // new accounts from one network
+  inviteMiss: { limit: 30, mins: 10 }, // wrong group codes per account
+};
+async function guard(key, { limit, mins }, message) {
+  const wait = await auth.checkLimit(key, limit, mins);
+  if (wait) throw new S.HttpError(429, message(auth.waitText(wait)));
+}
+
 route(
   'POST',
   '/api/auth/register',
   async (ctx) => {
-    if (await auth.rateLimited('reg:' + ctx.ip, 20)) throw new S.HttpError(429, 'Too many attempts. Try again in a few minutes.');
-    return ctx.startSession(await S.register(ctx.body));
+    const key = 'register:' + auth.limitKey(ctx.ip || 'unknown');
+    await guard(key, LIMITS.register, (w) => `Too many new accounts from this network. Try again in ${w}.`);
+    const id = await S.register(ctx.body);
+    await auth.recordAttempt(key);
+    return ctx.startSession(id);
   },
   { open: true }
 );
@@ -93,8 +108,23 @@ route(
   'POST',
   '/api/auth/login',
   async (ctx) => {
-    if (await auth.rateLimited('login:' + ctx.ip, 15)) throw new S.HttpError(429, 'Too many attempts. Try again in a few minutes.');
-    return ctx.startSession(await S.login(ctx.body));
+    const email = typeof ctx.body.email === 'string' ? ctx.body.email.trim().toLowerCase() : '';
+    const emailKey = 'loginfail:e:' + auth.limitKey(email);
+    const ipKey = ctx.ip ? 'loginfail:ip:' + auth.limitKey(ctx.ip) : null;
+    await guard(emailKey, LIMITS.loginEmail, (w) => `Too many wrong passwords for this email. Try again in ${w}.`);
+    if (ipKey) await guard(ipKey, LIMITS.loginIp, (w) => `Too many failed sign-ins from this network. Try again in ${w}.`);
+    let id;
+    try {
+      id = await S.login(ctx.body);
+    } catch (err) {
+      if (err.status === 401) {
+        await auth.recordAttempt(emailKey);
+        if (ipKey) await auth.recordAttempt(ipKey);
+      }
+      throw err;
+    }
+    await auth.clearAttempts(emailKey);
+    return ctx.startSession(id);
   },
   { open: true }
 );
@@ -122,12 +152,21 @@ route('POST', '/api/groups/:gid/members', (ctx) => ok(S.addMember(ctx.user, ctx.
 route('DELETE', '/api/groups/:gid/members/:id', (ctx) => ok(S.removeMember(ctx.user, ctx.gid, ctx.id)));
 route('PATCH', '/api/groups/:gid/members/:id', (ctx) => ok(S.setRole(ctx.user, ctx.gid, ctx.id, ctx.body)));
 
-// Codes are short enough to type, so limit guessing per account.
-const inviteGuard = async (ctx) => {
-  if (await auth.rateLimited('invite:' + ctx.user.id, 40)) throw new S.HttpError(429, 'Too many code attempts. Try again in a few minutes.');
-};
-route('GET', '/api/invite/:code', async (ctx) => (await inviteGuard(ctx), S.inviteInfo(ctx.user, ctx.params.code)));
-route('POST', '/api/invite/:code/join', async (ctx) => (await inviteGuard(ctx), { id: await S.joinInvite(ctx.user, ctx.params.code, ctx.body) }));
+// Codes are short enough to type, so limit wrong guesses per account. Valid codes never count.
+async function inviteLookup(ctx, fn) {
+  const key = 'invitemiss:' + ctx.user.id;
+  await guard(key, LIMITS.inviteMiss, (w) => `Too many wrong group codes. Try again in ${w}.`);
+  try {
+    return await fn();
+  } catch (err) {
+    if (err.status === 404) await auth.recordAttempt(key);
+    throw err;
+  }
+}
+route('GET', '/api/invite/:code', (ctx) => inviteLookup(ctx, () => S.inviteInfo(ctx.user, ctx.params.code)));
+route('POST', '/api/invite/:code/join', (ctx) =>
+  inviteLookup(ctx, async () => ({ id: await S.joinInvite(ctx.user, ctx.params.code, ctx.body) }))
+);
 
 route('POST', '/api/groups/:gid/pool', (ctx) => ok(S.createPool(ctx.user, ctx.gid, ctx.body)));
 route('PATCH', '/api/groups/:gid/pool', (ctx) => ok(S.updatePool(ctx.user, ctx.gid, ctx.body)));
