@@ -228,21 +228,122 @@ async function register(body) {
   if (password.length < 8) throw bad('Password must be at least 8 characters');
   if (password.length > 200) throw bad('Password is too long');
   const hash = await auth.hashPassword(password);
+  const recoveryKey = auth.newRecoveryKey();
   const row = await q.get(
-    'INSERT INTO users (name, email, pass_hash) VALUES (?, ?, ?) ON CONFLICT (email) DO NOTHING RETURNING id',
+    'INSERT INTO users (name, email, pass_hash, recovery_hash) VALUES (?, ?, ?, ?) ON CONFLICT (email) DO NOTHING RETURNING id',
     name,
     email,
-    hash
+    hash,
+    auth.recoveryHash(recoveryKey)
   );
-  if (!row) throw new HttpError(409, 'An account with this email already exists');
-  return row.id;
+  if (!row) throw new HttpError(409, 'An account with this email already exists. Sign in, or use "Forgot password".');
+  return { id: row.id, recoveryKey };
+}
+
+function newPassword(value) {
+  const password = typeof value === 'string' ? value : '';
+  if (password.length < 8) throw bad('New password must be at least 8 characters');
+  if (password.length > 200) throw bad('Password is too long');
+  return password;
+}
+
+/** Sets a new password and signs the user out everywhere else. */
+async function setPassword(userId, password) {
+  const hash = await auth.hashPassword(password);
+  await tx(async () => {
+    await q.run('UPDATE users SET pass_hash = ? WHERE id = ?', hash, userId);
+    await q.run('DELETE FROM sessions WHERE user_id = ?', userId);
+  });
+}
+
+/** Forgot password with the recovery key. Returns a fresh key, because the old one has now been used. */
+async function resetWithRecoveryKey(body) {
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const key = auth.normaliseKey(body.recovery_key);
+  const password = newPassword(body.password);
+  if (!email || key.length !== 16) throw bad('Enter your email and the 16-character recovery key');
+  const u = await q.get('SELECT id, recovery_hash FROM users WHERE email = ?', email);
+  if (!u || !u.recovery_hash || !auth.sameHash(u.recovery_hash, auth.recoveryHash(key))) {
+    throw bad('That email and recovery key do not match. Check both and try again.');
+  }
+  await setPassword(u.id, password);
+  const fresh = auth.newRecoveryKey();
+  await q.run('UPDATE users SET recovery_hash = ? WHERE id = ?', auth.recoveryHash(fresh), u.id);
+  return { id: u.id, recoveryKey: fresh };
+}
+
+/** Signed in: make a new recovery key (the old one stops working). */
+async function createRecoveryKey(user) {
+  const key = auth.newRecoveryKey();
+  await q.run('UPDATE users SET recovery_hash = ? WHERE id = ?', auth.recoveryHash(key), user.id);
+  return key;
+}
+
+async function changePassword(user, body) {
+  const u = await q.get('SELECT pass_hash FROM users WHERE id = ?', user.id);
+  if (!(await auth.verifyPassword(String(body.current_password ?? ''), u.pass_hash))) throw bad('Your current password is not right');
+  await setPassword(user.id, newPassword(body.password));
+}
+
+// ----- optional email reset (needs RESEND_API_KEY and MAIL_FROM) -----
+const emailResetEnabled = () => !!(process.env.RESEND_API_KEY && process.env.MAIL_FROM);
+
+function appUrl(req) {
+  if (process.env.APP_URL) return process.env.APP_URL.replace(/\/+$/, '');
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
+  return `http://${req.headers.host || 'localhost:3000'}`; // local development only
+}
+
+async function sendResetEmail(req, body) {
+  if (!emailResetEnabled()) throw bad('Email reset is not set up. Use your recovery key instead.');
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw bad('Enter a valid email address');
+  const u = await q.get('SELECT id, name FROM users WHERE email = ?', email);
+  // Same answer whether or not the account exists, so the form cannot be used to find accounts.
+  if (!u) return;
+  const token = crypto.randomBytes(32).toString('base64url');
+  await q.run(
+    "INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES (?, ?, now() + interval '30 minutes')",
+    auth.sha256(token),
+    u.id
+  );
+  await q.run("DELETE FROM password_resets WHERE expires_at < now() - interval '1 day'");
+  const link = `${appUrl(req)}/#/reset/${token}`;
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      from: process.env.MAIL_FROM,
+      to: [email],
+      subject: 'Reset your TripSplit password',
+      text: `Hi ${u.name},\n\nOpen this link to choose a new TripSplit password. It works once and expires in 30 minutes:\n\n${link}\n\nIf you did not ask for this, you can ignore this email.`,
+    }),
+  });
+  if (!res.ok) {
+    console.error('Reset email failed', res.status, await res.text().catch(() => ''));
+    throw new HttpError(502, 'Could not send the email right now. Try again, or use your recovery key.');
+  }
+}
+
+async function resetWithToken(body) {
+  const token = typeof body.token === 'string' ? body.token : '';
+  const password = newPassword(body.password);
+  const row = await q.get(
+    'SELECT user_id FROM password_resets WHERE token_hash = ? AND used_at IS NULL AND expires_at > now()',
+    auth.sha256(token)
+  );
+  if (!row) throw bad('This reset link has expired or was already used. Ask for a new one.');
+  await q.run('UPDATE password_resets SET used_at = now() WHERE user_id = ? AND used_at IS NULL', row.user_id);
+  await setPassword(row.user_id, password);
+  return row.user_id;
 }
 
 async function login(body) {
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   const password = typeof body.password === 'string' ? body.password : '';
   const u = await q.get('SELECT * FROM users WHERE email = ?', email);
-  if (!u || !(await auth.verifyPassword(password, u.pass_hash))) throw new HttpError(401, 'Email or password is incorrect');
+  if (!u) throw new HttpError(401, 'No account uses this email. Check it, or create an account.');
+  if (!(await auth.verifyPassword(password, u.pass_hash))) throw new HttpError(401, 'That password is not right. Try again, or use "Forgot password".');
   return u.id;
 }
 
@@ -962,6 +1063,12 @@ module.exports = {
   register,
   login,
   updateMe,
+  resetWithRecoveryKey,
+  createRecoveryKey,
+  changePassword,
+  emailResetEnabled,
+  sendResetEmail,
+  resetWithToken,
   createGroup,
   updateGroup,
   resetInvite,

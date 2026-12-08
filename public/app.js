@@ -100,15 +100,25 @@ class ApiError extends Error {
 }
 async function api(method, path, body) {
   let res;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 25000);
   try {
     res = await fetch('/api' + path, {
       method,
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'tripsplit' },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctrl.signal,
     });
-  } catch {
-    throw new ApiError('You seem to be offline. Check your connection and try again.', 0);
+  } catch (err) {
+    throw new ApiError(
+      err.name === 'AbortError'
+        ? 'The server is taking too long. Check your connection and try again.'
+        : 'You seem to be offline. Check your connection and try again.',
+      0
+    );
+  } finally {
+    clearTimeout(timer);
   }
   let data = null;
   try {
@@ -120,18 +130,20 @@ async function api(method, path, body) {
     session.user = null;
     rememberNext();
     go('#/login');
-    throw new ApiError('Please sign in', 401);
+    const e = new ApiError('Please sign in', 401);
+    e.redirected = true; // the sign-in screen is already showing, so callers stay quiet
+    throw e;
   }
   if (!res.ok) throw new ApiError(data?.error || `Something went wrong (${res.status})`, res.status);
   return data;
 }
 
 // ---------- session + UI chrome ----------
-const session = { user: null, currencies: ['INR'], unread: 0, installPrompt: null };
+const session = { user: null, currencies: ['INR'], unread: 0, installPrompt: null, emailReset: false };
 
 function rememberNext() {
   const h = location.hash;
-  if (h && !h.startsWith('#/login') && !h.startsWith('#/register')) sessionStorage.setItem('next', h);
+  if (h && !/^#\/(login|register|forgot|reset)/.test(h)) sessionStorage.setItem('next', h);
 }
 function takeNext() {
   const n = sessionStorage.getItem('next');
@@ -237,19 +249,30 @@ function handleForm(form, fn) {
     e.preventDefault();
     const btn = $('button[type=submit]', form);
     const errBox = $('.form-error', form);
+    if (form.dataset.busy) return; // ignore double taps
+    form.dataset.busy = '1';
     if (errBox) errBox.hidden = true;
-    if (btn) btn.disabled = true;
+    const label = btn?.textContent;
+    if (btn) {
+      btn.disabled = true;
+      if (btn.dataset.busy) btn.textContent = btn.dataset.busy;
+    }
     try {
       await fn(new FormData(form));
     } catch (err) {
-      if (err.status === 401) return;
+      if (err.redirected) return;
       if (errBox) {
         errBox.textContent = err.message;
         errBox.hidden = false;
         errBox.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        errBox.focus?.();
       } else toast(err.message, 'error');
     } finally {
-      if (btn) btn.disabled = false;
+      delete form.dataset.busy;
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        if (btn.dataset.busy) btn.textContent = label;
+      }
     }
   });
 }
@@ -329,6 +352,66 @@ function poolMeter(g) {
 }
 
 // ---------- views: auth ----------
+/** Password input with a Show/Hide button. */
+function pwField({ id, name = 'password', label = 'Password', autocomplete = 'current-password', hint = '', extra = '' }) {
+  return html`<div class="field">
+    <div class="label-row"><label for="${id}">${label}</label>${extra}</div>
+    <div class="pw-wrap">
+      <input id="${id}" name="${name}" type="password" autocomplete="${autocomplete}" required minlength="8" spellcheck="false" autocapitalize="off" />
+      <button type="button" class="pw-toggle" data-pw="${id}" aria-controls="${id}" aria-pressed="false">Show</button>
+    </div>
+    ${hint ? html`<p class="hint">${hint}</p>` : ''}
+  </div>`;
+}
+function bindPwToggles(root = document) {
+  $$('[data-pw]', root).forEach((b) =>
+    b.addEventListener('click', () => {
+      const inp = document.getElementById(b.dataset.pw);
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      b.textContent = show ? 'Hide' : 'Show';
+      b.setAttribute('aria-pressed', String(show));
+      b.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+      inp.focus({ preventScroll: true });
+    })
+  );
+}
+
+async function signedIn() {
+  session.user = await api('GET', '/me');
+  renderNav();
+  pollNow();
+}
+
+/** Shows a recovery key once, then continues to `next`. */
+function viewRecoveryKey(key, { title = 'Save your recovery key', intro, next = '#/' } = {}) {
+  render(html`
+    <section class="auth">
+      <h1>${title}</h1>
+      <p class="auth-intro">
+        ${intro ||
+        'If you ever forget your password, this key lets you set a new one. Save it somewhere safe, like your notes app or a screenshot. It is shown only now.'}
+      </p>
+      <div class="panel">
+        <p class="small muted">Recovery key</p>
+        <p class="group-code recovery-key" id="rk">${key}</p>
+        <div class="row" style="gap:8px;margin-top:12px">
+          <button class="btn btn-small" type="button" id="rk-copy">Copy key</button>
+          ${navigator.share ? html`<button class="btn btn-small" type="button" id="rk-share">Save or share</button>` : ''}
+        </div>
+        <label class="checkline" style="margin-top:16px">
+          <input type="checkbox" id="rk-saved" />
+          <span>I have saved my recovery key</span>
+        </label>
+        <div class="form-actions"><button class="btn btn-primary btn-block" id="rk-done" type="button" disabled>Continue</button></div>
+      </div>
+    </section>`);
+  $('#rk-copy').addEventListener('click', () => copyText(key, 'Recovery key copied'));
+  $('#rk-share')?.addEventListener('click', () => navigator.share({ title: 'TripSplit recovery key', text: `TripSplit recovery key: ${key}` }).catch(() => {}));
+  $('#rk-saved').addEventListener('change', (e) => ($('#rk-done').disabled = !e.target.checked));
+  $('#rk-done').addEventListener('click', () => go(next));
+}
+
 function viewAuth(mode) {
   const isLogin = mode === 'login';
   render(html`
@@ -340,7 +423,7 @@ function viewAuth(mode) {
           : 'You need an account to create groups or join one from an invite link.'}
       </p>
       <form id="auth-form" class="panel" novalidate>
-        <p class="form-error" role="alert" hidden></p>
+        <p class="form-error" role="alert" tabindex="-1" hidden></p>
         ${isLogin
           ? ''
           : html`<div class="field">
@@ -350,28 +433,127 @@ function viewAuth(mode) {
             </div>`}
         <div class="field">
           <label for="email">Email</label>
-          <input id="email" name="email" type="email" autocomplete="email" required />
+          <input id="email" name="email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" required value="${sessionStorage.getItem('lastEmail') || ''}" />
         </div>
-        <div class="field">
-          <label for="password">Password</label>
-          <input id="password" name="password" type="password" autocomplete="${isLogin ? 'current-password' : 'new-password'}" required minlength="8" />
-          ${isLogin ? '' : html`<p class="hint">At least 8 characters.</p>`}
-        </div>
+        ${pwField({
+          id: 'password',
+          autocomplete: isLogin ? 'current-password' : 'new-password',
+          hint: isLogin ? '' : 'At least 8 characters.',
+          extra: isLogin ? html`<a href="#/forgot" class="small">Forgot password?</a>` : '',
+        })}
         <div class="form-actions">
-          <button class="btn btn-primary btn-block" type="submit">${isLogin ? 'Sign in' : 'Create account'}</button>
+          <button class="btn btn-primary btn-block" type="submit" data-busy="${isLogin ? 'Signing in…' : 'Creating account…'}">${isLogin ? 'Sign in' : 'Create account'}</button>
         </div>
       </form>
       <p style="margin-top:16px">
         ${isLogin ? html`New here? <a href="#/register">Create an account</a>` : html`Already have an account? <a href="#/login">Sign in</a>`}
       </p>
     </section>`);
-  handleForm($('#auth-form'), async (fd) => {
+  bindPwToggles();
+  const form = $('#auth-form');
+  form.email.addEventListener('input', () => sessionStorage.setItem('lastEmail', form.email.value.trim()));
+  handleForm(form, async (fd) => {
     const body = Object.fromEntries(fd);
-    await api('POST', isLogin ? '/auth/login' : '/auth/register', body);
-    session.user = await api('GET', '/me');
-    renderNav();
-    pollNow();
-    go(takeNext());
+    body.email = String(body.email || '').trim();
+    if (!isLogin && !String(body.name || '').trim()) throw new FormError('Enter your name');
+    if (!body.email) throw new FormError('Enter your email');
+    if (!body.password) throw new FormError('Enter your password');
+    if (!isLogin && body.password.length < 8) throw new FormError('Password must be at least 8 characters');
+    const r = await api('POST', isLogin ? '/auth/login' : '/auth/register', body);
+    await signedIn();
+    const next = takeNext();
+    if (r.recovery_key) return viewRecoveryKey(r.recovery_key, { next });
+    go(next);
+  });
+}
+
+function viewForgot() {
+  const emailOn = session.emailReset;
+  const remembered = sessionStorage.getItem('lastEmail') || '';
+  render(html`
+    <a class="back" href="#/login">← Sign in</a>
+    <section class="auth" style="margin-top:2vh">
+      <h1>Forgot your password?</h1>
+      <p class="auth-intro">Use the recovery key you saved when you created your account to choose a new password.</p>
+      <form id="rk-form" class="panel" novalidate>
+        <p class="form-error" role="alert" tabindex="-1" hidden></p>
+        <div class="field">
+          <label for="f-email">Email</label>
+          <input id="f-email" name="email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" required value="${remembered}" />
+        </div>
+        <div class="field">
+          <label for="f-key">Recovery key</label>
+          <input id="f-key" name="recovery_key" class="code-input key-input" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" placeholder="ABCD-EFGH-JKMN-PQRS" required />
+          <p class="hint">16 letters and numbers. Capitals and dashes are optional.</p>
+        </div>
+        ${pwField({ id: 'f-pass', label: 'New password', autocomplete: 'new-password', hint: 'At least 8 characters.' })}
+        <div class="form-actions"><button class="btn btn-primary btn-block" type="submit" data-busy="Saving…">Set new password</button></div>
+      </form>
+      ${emailOn
+        ? html`<form id="mail-form" class="panel" style="margin-top:16px" novalidate>
+            <h2>No recovery key?</h2>
+            <p class="small muted" style="margin-top:6px">We can email you a link to set a new password. It works once and expires in 30 minutes.</p>
+            <p class="form-error" role="alert" tabindex="-1" hidden style="margin-top:12px"></p>
+            <div class="field" style="margin-top:12px">
+              <label for="m-email">Email</label>
+              <input id="m-email" name="email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" required value="${remembered}" />
+            </div>
+            <div class="form-actions"><button class="btn btn-block" type="submit" data-busy="Sending…">Email me a reset link</button></div>
+          </form>`
+        : html`<p class="callout" style="margin-top:16px">
+            No recovery key? Signed in on another phone or computer? Open <strong>Account</strong> there and make a new
+            recovery key, or change your password directly.
+          </p>`}
+    </section>`);
+  bindPwToggles();
+  const keyInp = $('#f-key');
+  keyInp.addEventListener('input', () => {
+    const clean = keyInp.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
+    const pretty = clean.match(/.{1,4}/g)?.join('-') ?? '';
+    if (pretty !== keyInp.value) keyInp.value = pretty;
+  });
+  handleForm($('#rk-form'), async (fd) => {
+    const key = String(fd.get('recovery_key')).replace(/[^A-Za-z0-9]/g, '');
+    if (!String(fd.get('email')).trim()) throw new FormError('Enter your email');
+    if (key.length !== 16) throw new FormError('The recovery key has 16 letters and numbers');
+    if (String(fd.get('password')).length < 8) throw new FormError('New password must be at least 8 characters');
+    const r = await api('POST', '/auth/recover', { email: String(fd.get('email')).trim(), recovery_key: key, password: fd.get('password') });
+    await signedIn();
+    viewRecoveryKey(r.recovery_key, {
+      title: 'Password changed',
+      intro: 'You are signed in. Your old recovery key has been used up, so here is a new one. Save it somewhere safe.',
+      next: takeNext(),
+    });
+  });
+  const mf = $('#mail-form');
+  if (mf)
+    handleForm(mf, async (fd) => {
+      if (!String(fd.get('email')).trim()) throw new FormError('Enter your email');
+      await api('POST', '/auth/forgot', { email: String(fd.get('email')).trim() });
+      mf.innerHTML = html`<h2>Check your email</h2>
+        <p class="muted" style="margin-top:8px">If an account uses that email, a reset link is on its way. It can take a minute, so check your spam folder too.</p>`.s;
+    });
+}
+
+function viewReset(token) {
+  render(html`
+    <section class="auth">
+      <h1>Choose a new password</h1>
+      <p class="auth-intro">This link works once. You will be signed in afterwards, and signed out on other devices.</p>
+      <form id="reset-form" class="panel" novalidate>
+        <p class="form-error" role="alert" tabindex="-1" hidden></p>
+        ${pwField({ id: 'r-pass', label: 'New password', autocomplete: 'new-password', hint: 'At least 8 characters.' })}
+        <div class="form-actions"><button class="btn btn-primary btn-block" type="submit" data-busy="Saving…">Save new password</button></div>
+      </form>
+      <p style="margin-top:16px"><a href="#/forgot">Ask for a new link</a></p>
+    </section>`);
+  bindPwToggles();
+  handleForm($('#reset-form'), async (fd) => {
+    if (String(fd.get('password')).length < 8) throw new FormError('New password must be at least 8 characters');
+    await api('POST', '/auth/reset', { token, password: fd.get('password') });
+    await signedIn();
+    toast('Password changed');
+    go('#/');
   });
 }
 
@@ -394,6 +576,12 @@ async function viewDashboard() {
         <a class="btn btn-primary" href="#/new-group">New group</a>
       </div>
     </div>
+    ${session.user.has_recovery
+      ? ''
+      : html`<p class="callout warn" style="margin-bottom:20px">
+          Make a recovery key so you can reset your password if you ever forget it.
+          <a href="#/account">Make one in Account</a>
+        </p>`}
     ${groups.length
       ? html`
           <section class="overall" aria-label="Overall balance">
@@ -1837,6 +2025,28 @@ function viewAccount() {
         <div class="form-actions"><button class="btn btn-block" type="submit">Save name</button></div>
       </form>
 
+      <section class="panel" id="recovery">
+        <h2>Recovery key</h2>
+        <p class="muted" style="margin:6px 0 12px">
+          ${session.user.has_recovery
+            ? 'You have a recovery key. Use it on the sign-in screen under "Forgot password?". Lost it? Make a new one, and the old key stops working.'
+            : 'You do not have a recovery key yet. Make one now so you can reset your password if you forget it.'}
+        </p>
+        <button class="btn ${session.user.has_recovery ? '' : 'btn-primary'} btn-block" id="new-key" type="button">
+          ${session.user.has_recovery ? 'Make a new recovery key' : 'Make a recovery key'}
+        </button>
+      </section>
+
+      <form id="pw-form" class="panel" novalidate>
+        <h2>Change password</h2>
+        <p class="form-error" role="alert" tabindex="-1" hidden style="margin-top:12px"></p>
+        <div style="margin-top:12px">
+          ${pwField({ id: 'pw-current', name: 'current_password', label: 'Current password' })}
+          ${pwField({ id: 'pw-new', label: 'New password', autocomplete: 'new-password', hint: 'At least 8 characters. Other phones and computers will be signed out.' })}
+        </div>
+        <div class="form-actions"><button class="btn btn-block" type="submit" data-busy="Saving…">Change password</button></div>
+      </form>
+
       <section class="panel">
         <h2>Install on your phone</h2>
         ${standalone
@@ -1866,6 +2076,27 @@ function viewAccount() {
 
       <div class="form-actions"><button class="btn btn-danger btn-block" id="logout">Sign out</button></div>
     </div>`);
+  bindPwToggles();
+  $('#new-key').addEventListener('click', async () => {
+    if (session.user.has_recovery) {
+      const ok = await ask({ title: 'Make a new recovery key?', body: 'Your current recovery key will stop working.', ok: 'Make new key' });
+      if (!ok) return;
+    }
+    try {
+      const { recovery_key } = await api('POST', '/me/recovery-key', {});
+      session.user.has_recovery = true;
+      viewRecoveryKey(recovery_key, { next: '#/account' });
+    } catch (e) {
+      if (!e.redirected) toast(e.message, 'error');
+    }
+  });
+  handleForm($('#pw-form'), async (fd) => {
+    if (!fd.get('current_password')) throw new FormError('Enter your current password');
+    if (String(fd.get('password')).length < 8) throw new FormError('New password must be at least 8 characters');
+    await api('POST', '/me/password', { current_password: fd.get('current_password'), password: fd.get('password') });
+    $('#pw-form').reset();
+    toast('Password changed');
+  });
   handleForm($('#me-form'), async (fd) => {
     const r = await api('PATCH', '/me', { name: fd.get('name') });
     session.user.name = r.name;
@@ -1946,6 +2177,10 @@ async function router() {
   const isGroupTab = parts[0] === 'g' && (!parts[2] || TABS.some(([k]) => k === parts[2]));
   if (!isGroupTab) viewGroup.lastKey = null;
 
+  // Password reset screens work signed in or out.
+  if (parts[0] === 'forgot') return viewForgot();
+  if (parts[0] === 'reset' && parts[1]) return viewReset(parts[1]);
+
   if (!session.user && parts[0] !== 'login' && parts[0] !== 'register') {
     rememberNext();
     return viewAuth(parts[0] === 'join' ? 'register' : 'login');
@@ -1975,7 +2210,7 @@ async function router() {
     }
     render(html`<div class="empty"><h1>Page not found</h1><p style="margin-top:12px"><a href="#/">Go to your groups</a></p></div>`);
   } catch (err) {
-    if (err.status === 401) return;
+    if (err.redirected) return;
     renderError(err);
   }
 }
@@ -1995,7 +2230,10 @@ window.addEventListener('beforeinstallprompt', (e) => {
       fetch('/api/meta').then((r) => (r.ok ? r.json() : null)),
     ]);
     session.user = me;
-    if (meta) session.currencies = meta.currencies;
+    if (meta) {
+      session.currencies = meta.currencies;
+      session.emailReset = !!meta.email_reset;
+    }
   } catch {
     /* offline: show sign-in which will explain */
   }

@@ -972,6 +972,53 @@ table.plain .num {
   font-family: ui-monospace, 'Cascadia Mono', 'SF Mono', Consolas, monospace;
 }
 
+/* password field with Show/Hide */
+.label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+.label-row label {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.pw-wrap {
+  position: relative;
+}
+.pw-wrap input {
+  padding-right: 76px;
+}
+.pw-toggle {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  min-width: 64px;
+  min-height: 38px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--step--1);
+  font-weight: 650;
+  cursor: pointer;
+}
+.pw-toggle:hover {
+  background: var(--line);
+}
+.code-input.key-input {
+  font-size: 1.0625rem !important;
+  letter-spacing: 0.04em;
+}
+.recovery-key {
+  font-size: var(--step-1);
+  letter-spacing: 0.06em;
+  overflow-wrap: anywhere;
+}
+
 /* auth */
 .auth {
   max-width: 420px;

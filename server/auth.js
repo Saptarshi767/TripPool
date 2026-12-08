@@ -55,11 +55,12 @@ async function userFromRequest(req) {
   const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
   if (!token) return null;
   const row = await q.get(
-    `SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id
+    `SELECT u.id, u.name, u.email, (u.recovery_hash IS NOT NULL) AS has_recovery
+       FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires_at > now()`,
     sha256(token)
   );
-  return row ? { id: row.id, name: row.name, email: row.email, token } : null;
+  return row ? { id: row.id, name: row.name, email: row.email, has_recovery: !!row.has_recovery, token } : null;
 }
 
 async function destroySession(token) {
@@ -108,7 +109,29 @@ const waitText = (seconds) => {
   return m <= 1 ? 'a minute' : `${m} minutes`;
 };
 
+// ---------- password recovery ----------
+// Recovery keys: 16 characters (about 79 bits) without look-alikes, shown as ABCD-EFGH-JKMN-PQRS.
+// High entropy, so a plain SHA-256 is enough to store them and guessing is not practical.
+const KEY_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+function newRecoveryKey() {
+  let k = '';
+  for (let i = 0; i < 16; i++) k += KEY_ALPHABET[crypto.randomInt(KEY_ALPHABET.length)];
+  return k.match(/.{4}/g).join('-');
+}
+const normaliseKey = (k) => String(k ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const recoveryHash = (k) => sha256('recovery:' + normaliseKey(k));
+function sameHash(a, b) {
+  const x = Buffer.from(String(a));
+  const y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
 module.exports = {
+  sha256,
+  newRecoveryKey,
+  normaliseKey,
+  recoveryHash,
+  sameHash,
   hashPassword,
   verifyPassword,
   createSession,

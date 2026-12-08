@@ -80,13 +80,8 @@ const clientIp = (req) =>
     .split(',')[0]
     .trim();
 
-// Only failed attempts count. A correct sign-in clears that email's failures.
-const LIMITS = {
-  loginEmail: { limit: 8, mins: 15 }, // wrong passwords for one email
-  loginIp: { limit: 40, mins: 15 }, // wrong passwords from one network, any email
-  register: { limit: 10, mins: 60 }, // new accounts from one network
-  inviteMiss: { limit: 30, mins: 10 }, // wrong group codes per account
-};
+// Sign-in and sign-up have no attempt limits (by request). Only wrong group-code guesses are limited.
+const INVITE_MISS = { limit: 30, mins: 10 };
 async function guard(key, { limit, mins }, message) {
   const wait = await auth.checkLimit(key, limit, mins);
   if (wait) throw new S.HttpError(429, message(auth.waitText(wait)));
@@ -96,38 +91,42 @@ route(
   'POST',
   '/api/auth/register',
   async (ctx) => {
-    const key = 'register:' + auth.limitKey(ctx.ip || 'unknown');
-    await guard(key, LIMITS.register, (w) => `Too many new accounts from this network. Try again in ${w}.`);
-    const id = await S.register(ctx.body);
-    await auth.recordAttempt(key);
-    return ctx.startSession(id);
+    const { id, recoveryKey } = await S.register(ctx.body);
+    await ctx.startSession(id);
+    return { ok: true, recovery_key: recoveryKey };
+  },
+  { open: true }
+);
+route('POST', '/api/auth/login', async (ctx) => ctx.startSession(await S.login(ctx.body)), { open: true });
+
+// Forgot password
+route(
+  'POST',
+  '/api/auth/recover',
+  async (ctx) => {
+    const { id, recoveryKey } = await S.resetWithRecoveryKey(ctx.body);
+    await ctx.startSession(id);
+    return { ok: true, recovery_key: recoveryKey };
   },
   { open: true }
 );
 route(
   'POST',
-  '/api/auth/login',
+  '/api/auth/forgot',
   async (ctx) => {
-    const email = typeof ctx.body.email === 'string' ? ctx.body.email.trim().toLowerCase() : '';
-    const emailKey = 'loginfail:e:' + auth.limitKey(email);
-    const ipKey = ctx.ip ? 'loginfail:ip:' + auth.limitKey(ctx.ip) : null;
-    await guard(emailKey, LIMITS.loginEmail, (w) => `Too many wrong passwords for this email. Try again in ${w}.`);
-    if (ipKey) await guard(ipKey, LIMITS.loginIp, (w) => `Too many failed sign-ins from this network. Try again in ${w}.`);
-    let id;
-    try {
-      id = await S.login(ctx.body);
-    } catch (err) {
-      if (err.status === 401) {
-        await auth.recordAttempt(emailKey);
-        if (ipKey) await auth.recordAttempt(ipKey);
-      }
-      throw err;
-    }
-    await auth.clearAttempts(emailKey);
-    return ctx.startSession(id);
+    await S.sendResetEmail(ctx.req, ctx.body);
+    return { ok: true };
   },
   { open: true }
 );
+route('POST', '/api/auth/reset', async (ctx) => ctx.startSession(await S.resetWithToken(ctx.body)), { open: true });
+
+// Signed in
+route('POST', '/api/me/recovery-key', async (ctx) => ({ recovery_key: await S.createRecoveryKey(ctx.user) }));
+route('POST', '/api/me/password', async (ctx) => {
+  await S.changePassword(ctx.user, ctx.body);
+  return ctx.startSession(ctx.user.id); // other devices are signed out, this one stays in
+});
 route(
   'POST',
   '/api/auth/logout',
@@ -138,9 +137,9 @@ route(
   },
   { open: true }
 );
-route('GET', '/api/me', (ctx) => ({ id: ctx.user.id, name: ctx.user.name, email: ctx.user.email }));
+route('GET', '/api/me', (ctx) => ({ id: ctx.user.id, name: ctx.user.name, email: ctx.user.email, has_recovery: ctx.user.has_recovery }));
 route('PATCH', '/api/me', (ctx) => S.updateMe(ctx.user, ctx.body));
-route('GET', '/api/meta', () => ({ currencies: S.CURRENCIES }), { open: true });
+route('GET', '/api/meta', () => ({ currencies: S.CURRENCIES, email_reset: S.emailResetEnabled() }), { open: true });
 
 const ok = (p) => p.then(() => ({ ok: true }));
 route('GET', '/api/dashboard', async (ctx) => ({ groups: await S.dashboard(ctx.user) }));
@@ -155,7 +154,7 @@ route('PATCH', '/api/groups/:gid/members/:id', (ctx) => ok(S.setRole(ctx.user, c
 // Codes are short enough to type, so limit wrong guesses per account. Valid codes never count.
 async function inviteLookup(ctx, fn) {
   const key = 'invitemiss:' + ctx.user.id;
-  await guard(key, LIMITS.inviteMiss, (w) => `Too many wrong group codes. Try again in ${w}.`);
+  await guard(key, INVITE_MISS, (w) => `Too many wrong group codes. Try again in ${w}.`);
   try {
     return await fn();
   } catch (err) {

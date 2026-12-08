@@ -145,6 +145,17 @@ CREATE TABLE IF NOT EXISTS rate_hits (
   at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- v2: password recovery
+ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_hash TEXT;
+CREATE TABLE IF NOT EXISTS password_resets (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS schema_meta (version INTEGER NOT NULL);
+
 CREATE INDEX IF NOT EXISTS idx_members_user ON members(user_id);
 CREATE INDEX IF NOT EXISTS idx_members_group ON members(group_id);
 CREATE INDEX IF NOT EXISTS idx_expenses_group ON expenses(group_id, date);
@@ -224,20 +235,35 @@ async function makeDriver() {
   };
 }
 
+// Bump when SCHEMA changes. A cold start does one quick version check instead of ~30 DDL round trips.
+const SCHEMA_VERSION = 2;
+
+async function schemaIsCurrent(d) {
+  try {
+    const rows = await d.query('SELECT max(version) AS v FROM schema_meta');
+    return Number(rows[0]?.v) >= SCHEMA_VERSION;
+  } catch {
+    return false; // table does not exist yet
+  }
+}
+
 let schemaPromise;
 async function ready() {
   const d = await driver();
   if (!schemaPromise) {
-    schemaPromise = d
-      .transaction(async (query) => {
+    schemaPromise = (async () => {
+      if (await schemaIsCurrent(d)) return;
+      await d.transaction(async (query) => {
         // Serialise schema setup if several cold starts happen at once.
         await query('SELECT pg_advisory_xact_lock(724301)');
         for (const stmt of SCHEMA.split(';').map((s) => s.trim()).filter(Boolean)) await query(stmt);
-      })
-      .catch((err) => {
-        schemaPromise = null;
-        throw err;
+        await query('DELETE FROM schema_meta');
+        await query('INSERT INTO schema_meta (version) VALUES ($1)', [SCHEMA_VERSION]);
       });
+    })().catch((err) => {
+      schemaPromise = null;
+      throw err;
+    });
   }
   await schemaPromise;
   return d;
