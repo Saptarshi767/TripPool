@@ -1,10 +1,10 @@
 /* TripSplit service worker: app shell offline, API always live. */
-const VERSION = 'tripsplit-v4';
+const VERSION = 'tripsplit-v5';
 const SHELL = [
   '/',
   '/index.html',
-  '/app.css?v=4',
-  '/app.js?v=4',
+  '/app.css?v=5',
+  '/app.js?v=5',
   '/qr.js?v=2',
   '/manifest.webmanifest',
   '/icons/icon.svg',

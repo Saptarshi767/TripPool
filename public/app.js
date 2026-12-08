@@ -383,6 +383,22 @@ async function signedIn() {
   pollNow();
 }
 
+const OLD_ACCOUNT_INTRO =
+  'TripSplit now has recovery keys. Here is yours. If you ever forget your password, this key lets you set a new one from the sign-in screen. Save it somewhere safe, like your notes app or a screenshot. It is shown only now.';
+
+/** Accounts made before recovery keys existed, already signed in: issue a key once and show it. */
+async function ensureRecoveryKey() {
+  if (!session.user || session.user.has_recovery) return false;
+  try {
+    const { recovery_key } = await api('POST', '/me/recovery-key', {});
+    session.user.has_recovery = true;
+    viewRecoveryKey(recovery_key, { intro: OLD_ACCOUNT_INTRO, next: location.hash || '#/' });
+    return true;
+  } catch {
+    return false; // offline or similar: the Account page still offers it
+  }
+}
+
 /** Shows a recovery key once, then continues to `next`. */
 function viewRecoveryKey(key, { title = 'Save your recovery key', intro, next = '#/' } = {}) {
   render(html`
@@ -462,7 +478,7 @@ function viewAuth(mode) {
     const r = await api('POST', isLogin ? '/auth/login' : '/auth/register', body);
     await signedIn();
     const next = takeNext();
-    if (r.recovery_key) return viewRecoveryKey(r.recovery_key, { next });
+    if (r.recovery_key) return viewRecoveryKey(r.recovery_key, { next, intro: r.new_key_for_old_account ? OLD_ACCOUNT_INTRO : undefined });
     go(next);
   });
 }
@@ -576,12 +592,6 @@ async function viewDashboard() {
         <a class="btn btn-primary" href="#/new-group">New group</a>
       </div>
     </div>
-    ${session.user.has_recovery
-      ? ''
-      : html`<p class="callout warn" style="margin-bottom:20px">
-          Make a recovery key so you can reset your password if you ever forget it.
-          <a href="#/account">Make one in Account</a>
-        </p>`}
     ${groups.length
       ? html`
           <section class="overall" aria-label="Overall balance">
@@ -2238,6 +2248,7 @@ window.addEventListener('beforeinstallprompt', (e) => {
     /* offline: show sign-in which will explain */
   }
   renderNav();
-  router();
+  const onResetScreen = /^#\/(forgot|reset)/.test(location.hash);
+  if (onResetScreen || !(await ensureRecoveryKey())) router();
   pollNow();
 })();

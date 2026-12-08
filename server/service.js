@@ -285,8 +285,34 @@ async function changePassword(user, body) {
   await setPassword(user.id, newPassword(body.password));
 }
 
-// ----- optional email reset (needs RESEND_API_KEY and MAIL_FROM) -----
-const emailResetEnabled = () => !!(process.env.RESEND_API_KEY && process.env.MAIL_FROM);
+// ----- email reset -----
+// Either Gmail (GMAIL_USER + GMAIL_APP_PASSWORD, no domain needed) or Resend (RESEND_API_KEY + MAIL_FROM).
+const gmailOn = () => !!(process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD);
+const resendOn = () => !!(process.env.RESEND_API_KEY && process.env.MAIL_FROM);
+const emailResetEnabled = () => gmailOn() || resendOn();
+
+let gmailTransport;
+async function sendMail({ to, subject, text }) {
+  if (gmailOn()) {
+    if (!gmailTransport) {
+      const nodemailer = require('nodemailer');
+      gmailTransport = nodemailer.createTransport({
+        host: 'smtp.gmail.com',
+        port: 465,
+        secure: true,
+        auth: { user: process.env.GMAIL_USER, pass: process.env.GMAIL_APP_PASSWORD.replace(/\s+/g, '') },
+      });
+    }
+    await gmailTransport.sendMail({ from: `TripSplit <${process.env.GMAIL_USER}>`, to, subject, text });
+    return;
+  }
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: process.env.MAIL_FROM, to: [to], subject, text }),
+  });
+  if (!res.ok) throw new Error(`Resend ${res.status}: ${await res.text().catch(() => '')}`);
+}
 
 function appUrl(req) {
   if (process.env.APP_URL) return process.env.APP_URL.replace(/\/+$/, '');
@@ -309,18 +335,14 @@ async function sendResetEmail(req, body) {
   );
   await q.run("DELETE FROM password_resets WHERE expires_at < now() - interval '1 day'");
   const link = `${appUrl(req)}/#/reset/${token}`;
-  const res = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      from: process.env.MAIL_FROM,
-      to: [email],
+  try {
+    await sendMail({
+      to: email,
       subject: 'Reset your TripSplit password',
       text: `Hi ${u.name},\n\nOpen this link to choose a new TripSplit password. It works once and expires in 30 minutes:\n\n${link}\n\nIf you did not ask for this, you can ignore this email.`,
-    }),
-  });
-  if (!res.ok) {
-    console.error('Reset email failed', res.status, await res.text().catch(() => ''));
+    });
+  } catch (err) {
+    console.error('Reset email failed:', err.message);
     throw new HttpError(502, 'Could not send the email right now. Try again, or use your recovery key.');
   }
 }
@@ -344,7 +366,15 @@ async function login(body) {
   const u = await q.get('SELECT * FROM users WHERE email = ?', email);
   if (!u) throw new HttpError(401, 'No account uses this email. Check it, or create an account.');
   if (!(await auth.verifyPassword(password, u.pass_hash))) throw new HttpError(401, 'That password is not right. Try again, or use "Forgot password".');
-  return u.id;
+  // Accounts made before recovery keys existed get one on their next sign-in.
+  // The WHERE keeps two simultaneous sign-ins from issuing two different keys.
+  let recoveryKey = null;
+  if (!u.recovery_hash) {
+    const key = auth.newRecoveryKey();
+    const set = await q.get('UPDATE users SET recovery_hash = ? WHERE id = ? AND recovery_hash IS NULL RETURNING id', auth.recoveryHash(key), u.id);
+    if (set) recoveryKey = key;
+  }
+  return { id: u.id, recoveryKey };
 }
 
 async function updateMe(user, body) {

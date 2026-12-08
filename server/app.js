@@ -97,7 +97,16 @@ route(
   },
   { open: true }
 );
-route('POST', '/api/auth/login', async (ctx) => ctx.startSession(await S.login(ctx.body)), { open: true });
+route(
+  'POST',
+  '/api/auth/login',
+  async (ctx) => {
+    const { id, recoveryKey } = await S.login(ctx.body);
+    await ctx.startSession(id);
+    return recoveryKey ? { ok: true, recovery_key: recoveryKey, new_key_for_old_account: true } : { ok: true };
+  },
+  { open: true }
+);
 
 // Forgot password
 route(
