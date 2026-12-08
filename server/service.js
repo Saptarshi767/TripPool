@@ -616,7 +616,9 @@ async function closePool(user, gid, body) {
         contrib.set(e.member_id, (contrib.get(e.member_id) || 0) + v);
       }
       const ids = [...contrib.keys()].filter((id) => contrib.get(id) > 0);
-      const parts = L.allocate(left, ids.map((id) => contrib.get(id)));
+      // Same rounding rule as the open-pool balances, so refunds leave nobody owing a paisa.
+      const credit = ids.map((id) => (state.ledger.net.get(id) || 0) + (state.ledger.per.get(id)?.poolLeftShare || 0));
+      const parts = L.allocate(left, ids.map((id) => contrib.get(id)), credit);
       const today = new Date().toISOString().slice(0, 10);
       for (let i = 0; i < ids.length; i++) {
         if (parts[i] > 0) {

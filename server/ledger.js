@@ -39,9 +39,10 @@ function toMinor(value) {
 
 /**
  * Split `total` into integers proportional to `weights` (largest remainder method).
- * Ties go to the earlier entry, so results are deterministic.
+ * Ties go to the entry with the higher `prefer` value, then to the earlier entry,
+ * so results are deterministic.
  */
-function allocate(total, weights) {
+function allocate(total, weights, prefer = null) {
   const sum = weights.reduce((a, b) => a + b, 0);
   if (!(sum > 0)) throw new LedgerError('Split weights must add up to more than zero');
   const raw = weights.map((w) => (total * w) / sum);
@@ -49,7 +50,11 @@ function allocate(total, weights) {
   let rest = total - out.reduce((a, b) => a + b, 0);
   const order = raw
     .map((r, i) => ({ i, frac: r - Math.floor(r) }))
-    .sort((a, b) => b.frac - a.frac || a.i - b.i);
+    .sort((a, b) => {
+      if (Math.abs(b.frac - a.frac) > 1e-9) return b.frac - a.frac;
+      if (prefer && prefer[b.i] !== prefer[a.i]) return prefer[b.i] - prefer[a.i];
+      return a.i - b.i;
+    });
   for (let k = 0; rest > 0; k = (k + 1) % order.length, rest--) out[order[k].i] += 1;
   return out;
 }
@@ -177,7 +182,13 @@ function computeBalances(state) {
     // Open pool: the unspent money still belongs to the contributors, in proportion to
     // what each put in. Nobody owes anybody for it yet.
     const ids = [...per.keys()].filter((id) => per.get(id).contributed - per.get(id).refunded > 0);
-    const parts = allocate(poolBalance, ids.map((id) => per.get(id).contributed - per.get(id).refunded));
+    // Rounding paisa go to whoever is furthest in credit, so they cancel the paisa left by
+    // the expense splits instead of leaving people "owing ₹0.01".
+    const parts = allocate(
+      poolBalance,
+      ids.map((id) => per.get(id).contributed - per.get(id).refunded),
+      ids.map((id) => net.get(id))
+    );
     ids.forEach((id, i) => {
       per.get(id).poolLeftShare = parts[i];
       add(id, -parts[i]);
